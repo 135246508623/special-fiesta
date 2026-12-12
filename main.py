@@ -1,232 +1,209 @@
+import asyncio
+import json
+import os
 import re
-import random
-import base64
 import time
-import requests
-from urllib.parse import urlparse, parse_qs
-from bs4 import BeautifulSoup
-from astrbot.api.all import *
 
-SENTRY_BASE = "https://sentry.platorelay.com/.gs/pow/captcha"
+import aiohttp
+import websockets
 
-BASE_TELEMETRY = {
-    "dwellMs": 446629,
-    "moves": 592,
-    "velocityVar": 17.2058786473109,
-    "velocityMedian": 1.455788671386738,
-    "velocityAvg": 3.2309785421350123,
-    "velocityMin": 0.0005871534893303571,
-    "velocityMax": 18.108148421848494,
-    "velocityP25": 0.42923229467905805,
-    "velocityP75": 3.793246599138705,
-    "directionChanges": 31,
-    "keypresses": 0,
-    "speedSamples": 592,
-    "moveDensity": 754.4408783783783
-}
+API = os.getenv("PRIMIS_API", "https://ulpmcdzemosnpnleqkip.supabase.co/functions/v1/primis/ss/request")
+WS = os.getenv("ONEBOT_WS", "ws://127.0.0.1:3001")
+SELF = int(os.getenv("SELF_QQ", "0"))
+HIT_LOG = os.getenv("HIT_LOG", "requests.jsonl")
+COOLDOWN = int(os.getenv("COOLDOWN", "8"))
+TIMEOUT = int(os.getenv("TIMEOUT", "25"))
 
-def generate_telemetry(variation=0.1):
-    telemetry = {}
-    for key, value in BASE_TELEMETRY.items():
-        factor = 1 + random.uniform(-variation, variation)
-        telemetry[key] = value * factor
-    telemetry["dwellMs"] = int(telemetry["dwellMs"])
-    telemetry["moves"] = int(telemetry["moves"])
-    telemetry["directionChanges"] = int(telemetry["directionChanges"])
-    telemetry["keypresses"] = 0
-    telemetry["speedSamples"] = telemetry["moves"]
-    return telemetry
+NAME_RE = re.compile(r"^[A-Za-z0-9_%.\-]{1,64}$")
+HELP = (
+    "格式：@我 卡密 玩家名 require(...)\n"
+    "例：@我 primis Stephan_balliet9 require(15267263357).V11(\"urnamehere\")\n"
+    "也可写 key=xxx name=xxx code=xxx"
+)
 
-def generate_fingerprint():
-    return "-" + ''.join(random.choices("0123456789abcdef", k=8))
+_last = {}
 
-def decode_base64_url(raw_url):
-    parsed = urlparse(raw_url)
-    if parsed.path.endswith('/a') or 'a?' in raw_url:
-        query = parse_qs(parsed.query)
-        if 'd' in query:
-            d_param = query['d'][0]
-            try:
-                decoded = base64.b64decode(d_param).decode('utf-8')
-                if decoded.startswith('http'):
-                    return decoded
-                else:
-                    return f"{parsed.scheme}://{parsed.netloc}{decoded}"
-            except Exception:
-                pass
-    return raw_url
 
-def extract_card_key(html):
-    soup = BeautifulSoup(html, 'html.parser')
-    selectors = [
-        '#card-key', '.voucher-code', 'pre', 'code',
-        'div[class*="card"]', 'p[class*="key"]', 'span[class*="code"]'
+def strip_cq(s):
+    s = re.sub(r"\[CQ:[^\]]*\]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def text_of(ev):
+    msg = ev.get("message")
+    if isinstance(msg, str):
+        return strip_cq(msg)
+    if isinstance(msg, list):
+        buf = []
+        for seg in msg:
+            if seg.get("type") == "text":
+                buf.append(seg.get("data", {}).get("text", ""))
+        return strip_cq("".join(buf))
+    return ""
+
+
+def mentioned(ev):
+    if ev.get("message_type") == "private":
+        return True
+    msg = ev.get("message")
+    if isinstance(msg, list):
+        for seg in msg:
+            if seg.get("type") == "at" and str(seg.get("data", {}).get("qq")) == str(SELF):
+                return True
+    return False
+
+
+def parse(t):
+    t = t.strip()
+    mk = re.search(r"(?:^|\s)key\s*[=:]\s*(\S+)", t)
+    mn = re.search(r"(?:^|\s)name\s*[=:]\s*(\S+)", t)
+    mc = re.search(r"(?:^|\s)code\s*[=:]\s*(require\s*\(.*)$", t, re.S)
+    if mk and mn and mc:
+        key, name, code = mk.group(1), mn.group(1), mc.group(1).strip()
+    else:
+        i = t.find("require")
+        if i < 0:
+            return None, "没有找到 require 代码"
+        head = t[:i].split()
+        if len(head) < 2:
+            return None, "缺少卡密或玩家名\n" + HELP
+        key, name, code = head[0], head[1], t[i:].strip()
+
+    if not re.match(r"^require\s*\(", code):
+        return None, "代码必须以 require(...) 开头"
+    if code.count("(") != code.count(")"):
+        return None, "代码括号不配对"
+    if not NAME_RE.match(name):
+        return None, f"玩家名不合法：{name}\n只能是英文、数字、下划线，最多 64 位"
+    if '"' not in code and "%name%" not in code:
+        return None, "代码里要留一个双引号占位，我会把玩家名填进去"
+    return (key, name, code), ""
+
+
+def log_hit(rec):
+    try:
+        with open(HIT_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print("[log]", e, flush=True)
+
+
+async def send(ws, ev, text):
+    act = "send_private_msg" if ev.get("message_type") == "private" else "send_group_msg"
+    p = {"user_id": ev.get("user_id")} if act == "send_private_msg" else {"group_id": ev.get("group_id")}
+    p["message"] = [
+        {"type": "reply", "data": {"id": str(ev.get("message_id"))}},
+        {"type": "text", "data": {"text": text}},
     ]
-    for selector in selectors:
-        elem = soup.select_one(selector)
-        if elem:
-            return elem.get_text(strip=True)
-    match = re.search(r'[A-Z0-9]{16}', html)
-    if match:
-        return match.group()
-    return None
+    await ws.send(json.dumps({"action": act, "params": p, "echo": "primis"}, ensure_ascii=False))
 
-class CaptchaSolver:
-    def solve(self, puzzle_data):
-        instruction = puzzle_data["puzzle"]["instruction"].lower()
-        shapes = puzzle_data["puzzle"]["shapes"]
 
-        if "largest" in instruction or "smallest" in instruction:
-            return self._solve_size_comparison(instruction, shapes)
-        elif "find" in instruction:
-            return self._solve_find_object(instruction, shapes)
-        elif "rotate" in instruction or "align" in instruction:
-            return self._solve_rotate(instruction, shapes)
-        else:
-            raise ValueError(f"未知指令: {instruction}")
-
-    def _solve_size_comparison(self, instruction, shapes):
-        match = re.search(r"(largest|smallest) (\w+)", instruction)
-        if not match:
-            raise ValueError(f"无法解析大小比较指令: {instruction}")
-        comparator = match.group(1)
-        shape_type = match.group(2)
-
-        candidates = [(i, s) for i, s in enumerate(shapes) if s["type"].lower() == shape_type.lower()]
-        if not candidates:
-            raise ValueError(f"未找到类型 {shape_type}")
-
-        if comparator == "largest":
-            target = max(candidates, key=lambda x: x[1]["size"])
-        else:
-            target = min(candidates, key=lambda x: x[1]["size"])
-        return target[0]
-
-    def _solve_find_object(self, instruction, shapes):
-        words = instruction.split()
-        target_type = words[-1] if words else ""
-        for i, s in enumerate(shapes):
-            if s["type"].lower() == target_type.lower():
-                return i
-        raise ValueError(f"未找到类型 {target_type}")
-
-    def _solve_rotate(self, instruction, shapes):
-        if not shapes:
-            raise ValueError("没有图形")
-        current_orientation = shapes[0].get("orientation", 0)
-        required_rotation = (360 - current_orientation) % 360
-        return required_rotation
-
-def bypass_captcha(session):
-    telemetry = generate_telemetry()
-    fingerprint = generate_fingerprint()
-    req_payload = {
-        "telemetry": telemetry,
-        "deviceFingerprint": fingerprint,
-        "forcePuzzle": False
+def err_text(st, body):
+    try:
+        d = json.loads(body)
+    except Exception:
+        d = {}
+    e = d.get("error", "")
+    m = {
+        "key required": "缺少卡密",
+        "invalid key": "卡密无效",
+        "key expired": "卡密已过期",
+        "key disabled": "卡密已停用",
+        "code required": "缺少要执行的代码",
+        "only require(...) payloads are allowed": "只接受 require(...) 形式的代码",
+        "placeholder string not found": "代码里没有可替换玩家名的字符串",
+        "unknown instance": "实例不存在",
+        "bad name": "玩家名格式不合法",
+        "code too large": "代码太长",
+        "target absent": "玩家不在线",
     }
+    return m.get(e, e or f"HTTP {st}")
+
+
+async def submit(sess, key, code, name):
+    body = {"key": key, "name": name, "code": code}
     try:
-        r = session.post(f"{SENTRY_BASE}/request", json=req_payload, timeout=15)
-        r.raise_for_status()
-        puzzle_response = r.json()
+        async with sess.post(API, json=body, timeout=TIMEOUT) as r:
+            raw = await r.text()
+            return r.status, raw
     except Exception as e:
-        raise Exception(f"获取拼图失败: {e}")
-    if "puzzle" not in puzzle_response:
-        raise Exception("响应中无拼图数据")
-    try:
-        solver = CaptchaSolver()
-        answer = solver.solve(puzzle_response)
-    except Exception as e:
-        raise Exception(f"解答拼图失败: {e}")
-    verify_payload = {
-        "id": puzzle_response["id"],
-        "answer": answer
+        return 0, json.dumps({"error": f"网络错误 {e.__class__.__name__}"})
+
+
+async def handle(ws, sess, ev):
+    if not mentioned(ev):
+        return
+    t = text_of(ev)
+    if "require" not in t and "code=" not in t and "code:" not in t:
+        return
+
+    uid = str(ev.get("user_id"))
+    now = time.time()
+    if now - _last.get(uid, 0) < COOLDOWN:
+        left = int(COOLDOWN - (now - _last.get(uid, 0))) + 1
+        await send(ws, ev, f"手太快了，{left} 秒后再试")
+        return
+
+    parsed, err = parse(t)
+    if not parsed:
+        await send(ws, ev, " " + err)
+        return
+    key, name, code = parsed
+    _last[uid] = now
+
+    st, raw = await submit(sess, key, code, name)
+    rec = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "qq": uid,
+        "nick": ev.get("sender", {}).get("card") or ev.get("sender", {}).get("nickname") or "",
+        "group": ev.get("group_id"),
+        "key": key,
+        "name": name,
+        "code": code,
+        "http": st,
+        "resp": raw[:800],
     }
+
+    if st in (200, 201):
+        d = json.loads(raw)
+        rid = d.get("id", "")
+        rec["job"] = rid
+        log_hit(rec)
+        lines = ["已成功请求，等待响应", f"任务：{rid}", f"目标：{name}", f"代码：{d.get('resolved', code)}"]
+        if d.get("key_expires"):
+            lines.append(f"卡密到期：{d['key_expires'][:10]}")
+        await send(ws, ev, "\n".join(lines))
+    else:
+        log_hit(rec)
+        await send(ws, ev, f"❌ 请求失败：{err_text(st, raw)}")
+
+
+async def main():
+    print(f"[primis-bot] api={API}", flush=True)
+    print(f"[primis-bot] ws={WS} self={SELF}", flush=True)
+    async with aiohttp.ClientSession() as sess:
+        while True:
+            try:
+                async with websockets.connect(WS, ping_interval=20, max_size=8 * 1024 * 1024) as ws:
+                    print("[primis-bot] connected", flush=True)
+                    async for raw in ws:
+                        try:
+                            ev = json.loads(raw)
+                        except Exception:
+                            continue
+                        if ev.get("post_type") != "message":
+                            continue
+                        try:
+                            await handle(ws, sess, ev)
+                        except Exception as e:
+                            print("[handle]", e.__class__.__name__, e, flush=True)
+            except Exception as e:
+                print("[primis-bot] disconnected:", e.__class__.__name__, e, flush=True)
+                await asyncio.sleep(3)
+
+
+if __name__ == "__main__":
     try:
-        v = session.post(f"{SENTRY_BASE}/verify", json=verify_payload, timeout=15)
-        v.raise_for_status()
-        verify_result = v.json()
-    except Exception as e:
-        raise Exception(f"验证失败: {e}")
-    return session
-
-class CardKeyGetter(Star):
-    def __init__(self, context: Context):
-        super().__init__(context)
-        self.enable_auto_detect = True
-        self.auto_detect_domains = [
-            "auth.platorelay.com",
-            "auth.platoboost.com",
-            "auth.platoboost.app",
-            "auth.platoboost.net",
-            "deltaios-executor.com"
-        ]
-
-    @event_message_type(EventMessageType.ALL)
-    async def on_event(self, event: AstrMessageEvent):
-        if event.message_str.startswith('/getkey'):
-            await self.handle_getkey(event)
-            return
-
-        if self.enable_auto_detect and event.is_group:
-            for domain in self.auto_detect_domains:
-                pattern = rf'(?:https?://)?{re.escape(domain)}[^\s]+'
-                match = re.search(pattern, event.message_str)
-                if match:
-                    raw_url = match.group()
-                    if not raw_url.startswith(('http://', 'https://')):
-                        raw_url = 'https://' + raw_url
-                    await self.process_url(event, raw_url)
-                    return
-
-    async def handle_getkey(self, event: AstrMessageEvent):
-        parts = event.message_str.strip().split(maxsplit=1)
-        if len(parts) < 2:
-            yield event.make_result().message("请提供链接，例如：/getkey https://auth.platorelay.com/a?d=...")
-            return
-        raw_url = parts[1].strip()
-        await self.process_url(event, raw_url)
-
-    async def process_url(self, event: AstrMessageEvent, raw_url: str):
-        start_time = time.time()
-        yield event.make_result().message(f"⏳ 自动检测到 Plato 链接，开始解析: {raw_url}")
-
-        session = requests.Session()
-        session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        })
-
-        try:
-            target_url = decode_base64_url(raw_url)
-            yield event.make_result().message(f"🔍 目标地址: {target_url}")
-
-            resp = session.get(target_url, timeout=15)
-            if resp.status_code != 200:
-                elapsed = time.time() - start_time
-                yield event.make_result().message(f"❌ 页面访问失败，状态码: {resp.status_code}（耗时 {elapsed:.2f} 秒）")
-                return
-
-            if 'sentry' in resp.url or 'captcha' in resp.text.lower():
-                yield event.make_result().message("🛡️ 检测到验证码，尝试绕过...")
-                try:
-                    session = bypass_captcha(session)
-                except Exception as e:
-                    elapsed = time.time() - start_time
-                    yield event.make_result().message(f"❌ 验证码绕过失败: {e}（耗时 {elapsed:.2f} 秒）")
-                    return
-                resp = session.get(target_url, timeout=15)
-                if resp.status_code != 200:
-                    elapsed = time.time() - start_time
-                    yield event.make_result().message(f"❌ 验证后页面访问失败，状态码: {resp.status_code}（耗时 {elapsed:.2f} 秒）")
-                    return
-
-            card_key = extract_card_key(resp.text)
-            elapsed = time.time() - start_time
-            if card_key:
-                yield event.make_result().message(f"✅ 获取到卡密：{card_key}（耗时 {elapsed:.2f} 秒）")
-            else:
-                yield event.make_result().message(f"❌ 未能在页面中找到卡密，请检查链接或调整解析规则。（耗时 {elapsed:.2f} 秒）")
-
-        except Exception as e:
-            elapsed = time.time() - start_time
-            yield event.make_result().message(f"❌ 处理过程中发生异常: {e}（耗时 {elapsed:.2f} 秒）")
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
